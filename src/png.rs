@@ -1,4 +1,4 @@
-use crate::Pixel;
+use crate::{ChSize, Pixel};
 use crate::crc::check_crc;
 use core::{fmt, panic};
 
@@ -7,6 +7,46 @@ const MIN_IMG_SIZE: usize = 67;
 const MIN_CHUNK_SIZE: usize = 12;
 const IHDR_SIZE: usize = 13;
 
+#[derive(Debug, Copy, Clone)]
+enum Filter {
+    None  = 0,
+    Sub   = 1,
+    Up    = 2,
+    Avg   = 3,
+    Paeth = 4
+}
+
+//TODO: return clean value (modulo 256 as signed integer or something like that)
+impl Filter {
+    fn sub(x: u8, a: u8) -> u8 {
+        return x - a;
+    }
+    
+    fn up(x: u8, b: u8) -> u8 {
+        return x - b;
+    }
+
+    fn avg(x: u8, a: u8, b: u8) -> u8 {
+        return x - ((a as f32 + b as f32) / 2.) as u8;
+    }
+
+    fn paeth(x: u8, a: u8, b: u8, c: u8) -> u8 {
+        let p = a + b - c;
+        let pa = i16::abs(p as i16 - a as i16) as u8;
+        let pb = i16::abs(p as i16 - b as i16) as u8;
+        let pc = i16::abs(p as i16 - c as i16) as u8;
+        let predictor = if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        };
+        return x - predictor;
+    }
+}
+
+//TODO: maybe add is_filtered?
 #[derive(Debug)]
 pub struct Metadata {
     pub width: usize,
@@ -124,24 +164,157 @@ impl ChunkInfo {
 }
 
 #[allow(dead_code)]
-pub struct Encoder {
-    idx: usize,
-    pixel_array: Vec<Pixel>,
+pub struct Encoder<T: ChSize> {
+    pixel_array: Vec<Pixel<T>>,
+    width: usize,
+    height: usize,
 }
 
-impl Encoder {
-    //TODO: change to Result<Self, Err> and validate buffer size
-    pub fn from_pixel_array(pixel_array: Vec<Pixel>) -> Result<Self, &'static str> {
+impl<T: ChSize> Encoder<T> {
+    //TODO: maybe we skip the pixel structs altogether and work with raw buffers all the way?
+    pub fn from_pixel_array(
+        pixel_array: Vec<Pixel<T>>,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, &'static str> {
         if pixel_array.len() == 0 {
             return Err("Input array must not be empty");
+        } else if pixel_array.len() % width != 0 {
+            return Err("Length of pixel array must be a multiple of width");
         }
-
-        //TODO: alpha compression
-        
         
         return Ok(Encoder {
-            idx: 0,
             pixel_array: pixel_array,
+            width: width,
+            height: height,
+        });
+    }
+
+    pub fn encode(&mut self, use_filtering: bool) -> Result<Vec<u8>, &'static str> {
+        //TODO: apply alpha compression where possible
+        let mut out_buf = Pixel::array_to_bytes(&self.pixel_array);
+        
+        if use_filtering {
+            self.apply_filters(&mut out_buf);
+        }
+
+        todo!()
+    }
+
+    //TODO: handle alpha compression here
+    fn apply_filters(&mut self, mut out_buf: &mut Vec<u8>) -> () {
+        let mut arena = Vec::<u8>::with_capacity(size_of::<Pixel<T>>() * self.width * 4);
+        let mut row_idx = 0;
+        
+        while row_idx < self.height {
+            let col_idx = row_idx * self.width;
+            let prev_row = if row_idx > 0 {
+                let prev_col_idx = (row_idx - 1) * self.width;
+                Some(&self.pixel_array[prev_col_idx..prev_col_idx + self.width])
+            } else {
+                None
+            };
+            let curr_row = &self.pixel_array[col_idx..col_idx + self.width];
+            self.filter_row(row_idx, curr_row, prev_row, &mut arena, &mut out_buf);
+
+            row_idx += 1;
+        }
+    }
+
+    fn filter_row(
+        &self,
+        row_idx: usize,
+        curr_row: &[Pixel<T>],
+        prev_row: Option<&[Pixel<T>]>,
+        arena: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>
+    ) -> () {
+        let scan_line_size = size_of::<Pixel<T>>() * self.width;
+        let bytes_per_ch = size_of::<Pixel<T>>() / 4;
+
+        let mut none_tot: u64 = 0;
+        let mut sub_tot: u64 = 0;
+        let mut up_tot: u64 = 0;
+        let mut avg_tot: u64 = 0;
+        let mut paeth_tot: u64 = 0;
+        
+        for (col_idx, curr_pixel) in curr_row.iter().enumerate() {
+            let x_bytes = curr_pixel.to_bytes();
+            let a_bytes = if col_idx > 0 {
+                curr_row[col_idx - 1].to_bytes()
+            } else {
+                [0; 8]
+            };
+            let b_bytes = match prev_row {
+                Some(line) => line[col_idx].to_bytes(),
+                None       => [0; 8]
+            };
+            let c_bytes = match prev_row {
+                Some(line) if col_idx > 0 => line[col_idx - 1].to_bytes(),
+                _                         => [0; 8]
+            };
+            
+            for byte_idx in 0..bytes_per_ch {
+                let x = x_bytes[byte_idx];
+                let a = a_bytes[byte_idx];
+                let b = b_bytes[byte_idx];
+                let c = c_bytes[byte_idx];
+
+                none_tot += x as u64;
+
+                let sub = Filter::sub(x, a);
+                sub_tot += sub as u64;
+                arena[col_idx] = sub;
+                
+                let up = Filter::up(x, b);
+                up_tot += up as u64;
+                arena[scan_line_size + col_idx] = sub;
+                
+                let avg = Filter::avg(x, a, b);
+                avg_tot += avg as u64;
+                arena[scan_line_size * 2 + col_idx] = sub;
+                
+                let paeth = Filter::paeth(x, a, b, c);
+                paeth_tot += paeth as u64;
+                arena[scan_line_size * 3 + col_idx] = sub;
+            }
+        }
+
+        let (filter, _) = [
+            (Filter::None, none_tot),
+            (Filter::Sub, sub_tot),
+            (Filter::Up, up_tot),
+            (Filter::Avg, avg_tot),
+            (Filter::Paeth, paeth_tot),
+        ].into_iter()
+        .min_by_key(|(_, value)| *value)
+        .unwrap();
+
+        out_buf[row_idx * scan_line_size] = filter as u8;
+
+        let start = row_idx * scan_line_size + 1;
+        let end = row_idx * scan_line_size * 2 + 1;
+        let bytes: Vec<u8>;
+
+        out_buf[start..end].copy_from_slice(match filter {
+            Filter::None => {
+                //TODO: this allocates on the heap for every row, we can probably get away with
+                //passing an array of bytes to this function and handling pixel boundaries manually
+                bytes = Pixel::array_to_bytes(curr_row);
+                &bytes[..]
+            },
+            Filter::Sub => {
+                &arena[..scan_line_size]
+            },
+            Filter::Up => {
+                &arena[scan_line_size..scan_line_size * 2]
+            },
+            Filter::Avg => {
+                &arena[scan_line_size * 2..scan_line_size * 3]
+            },
+            Filter::Paeth => {
+                &arena[scan_line_size * 3..scan_line_size * 4]
+            }
         });
     }
 }

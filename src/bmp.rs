@@ -1,4 +1,4 @@
-use crate::{ColorComposition, Pixel, pad_be};
+use crate::{ChSize, ColorComposition, Pixel, pad_be};
 
 const FILE_HEADER_SIZE: usize = 14;
 const MIN_DIB_HEADER_SIZE: usize = 40;
@@ -153,7 +153,7 @@ pub struct Decoder {
     pub metadata: Metadata,
 }
 
-type MaybePixelArray = Result<Vec<Pixel>, &'static str>;
+type MaybePixelArray<T> = Result<Vec<Pixel<T>>, &'static str>;
 
 impl Decoder {
     //TODO: maybe use a slice here instead of vec?
@@ -166,22 +166,22 @@ impl Decoder {
         });
     }
 
-    //TODO
-    pub fn get_pixel_array(&self) -> MaybePixelArray {
+    //TODO: This shouldn't be public
+    pub fn get_pixel_array<T: ChSize>(&self) -> MaybePixelArray<T> {
         return match self.metadata.compression {
             Compression::None => self.read_rgb_stream(),
             _ => unimplemented!()
         }
     }
 
-    fn read_rgb_stream(&self) -> MaybePixelArray {
+    fn read_rgb_stream<T: ChSize>(&self) -> MaybePixelArray<T> {
         let row_stride = ((self.metadata.width * self.metadata.bits_ppx + 7) / 8 + 3) & !3;
 
         if self.buf.len() != self.metadata.header_size + row_stride * self.metadata.height {
             return Err("Buffer does not match expected size");
         }
 
-        let mut pixel_buf = Vec::<Pixel>::with_capacity(self.metadata.width * self.metadata.height);
+        let mut pixel_buf = Vec::<Pixel<T>>::with_capacity(self.metadata.width * self.metadata.height);
         let bytes_ppx = self.metadata.bits_ppx / 8;
         
         let mut row_idx = if self.metadata.is_top_down { 0 } else { self.metadata.height - 1 };
@@ -191,7 +191,7 @@ impl Decoder {
             let offset = self.metadata.px_data_offset + row_idx * row_stride + col_idx * bytes_ppx;
             
             let slice = pad_be::<8>(&self.buf[offset..offset + bytes_ppx])?;
-            let pixel = Pixel::from_int(u64::from_be_bytes(slice), ColorComposition::BGR8)?;
+            let pixel = Pixel::from_int(u64::from_be_bytes(slice), ColorComposition::BGR)?;
             pixel_buf.push(pixel);
 
             col_idx = (col_idx + 1) % (self.metadata.width);
